@@ -152,6 +152,7 @@ app.post('/api/reviews', (req, res) => {
         data: data || new Date().toISOString().slice(0, 16).replace('T', ' '),
         user: userName.slice(0, 40),
         hwid_hash: hwid,
+        avatar_url: typeof req.body.avatar_url === 'string' ? req.body.avatar_url.slice(0, 300) : '',
         approved: true,
     };
 
