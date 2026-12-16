@@ -26,13 +26,32 @@ const helmet  = require('helmet');
 const fs      = require('fs');
 const path    = require('path');
 const crypto  = require('crypto');
+const { MongoClient, ServerApiVersion } = require('mongodb');
 
 const app  = express();
 const PORT = process.env.PORT || 3001;
 
-const REVIEWS_FILE  = path.join(__dirname, 'reviews.json');
 const LICENTE_FILE  = path.join(__dirname, '..', '..', 'licente.json');
 const ADMIN_PASS    = process.env.KRS_ADMIN_PASS || 'KRSoptim1923';
+const MONGO_URI     = process.env.MONGODB_URI || 'mongodb+srv://dragosstefan800_db_user:smpG9I9X291toTFF@krsoptim.kqyk4xc.mongodb.net/';
+
+// ── MongoDB client ──
+const mongoClient = new MongoClient(MONGO_URI, {
+    serverApi: { version: ServerApiVersion.v1, strict: true, deprecationErrors: true }
+});
+let db = null;
+let reviewsCol = null;
+
+async function connectMongo() {
+    try {
+        await mongoClient.connect();
+        db = mongoClient.db('krsoptim');
+        reviewsCol = db.collection('reviews');
+        console.log('[MongoDB] Conectat cu succes.');
+    } catch (e) {
+        console.error('[MongoDB] Eroare conectare:', e.message);
+    }
+}
 
 // ── Pachete valide ──
 const VALID_PACKAGES = ['Basic', 'Mid', 'Premium', 'BRONZ', 'SILVER', 'DIAMOND', 'Bronz', 'Silver', 'Diamond'];
@@ -42,19 +61,20 @@ app.use(cors({ origin: '*' }));
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '50kb' }));
 
-// ── Helpers ──
-function readReviews() {
+// ── Helpers reviews MongoDB ──
+async function readReviews() {
     try {
-        const raw = fs.readFileSync(REVIEWS_FILE, 'utf-8');
-        const data = JSON.parse(raw);
-        return Array.isArray(data) ? data : [];
-    } catch {
+        if (!reviewsCol) return [];
+        return await reviewsCol.find({ approved: { $ne: false } }).toArray();
+    } catch (e) {
+        console.error('[Reviews] Eroare citire:', e.message);
         return [];
     }
 }
 
-function writeReviews(reviews) {
-    fs.writeFileSync(REVIEWS_FILE, JSON.stringify(reviews, null, 2), 'utf-8');
+async function writeReview(review) {
+    if (!reviewsCol) throw new Error('MongoDB nedisponibil.');
+    await reviewsCol.insertOne(review);
 }
 
 function makeId() {
@@ -82,20 +102,20 @@ function packageCategory(pachet) {
 }
 
 // ── GET /api/reviews ──
-app.get('/api/reviews', (req, res) => {
-    const reviews = readReviews()
-        .filter(r => r.approved !== false)
+app.get('/api/reviews', async (req, res) => {
+    const reviews = await readReviews();
+    const sorted = reviews
         .sort((a, b) => {
             const da = new Date(a.data || 0).getTime() || 0;
             const db = new Date(b.data || 0).getTime() || 0;
             if (db !== da) return db - da;
             return String(b.id || '').localeCompare(String(a.id || ''));
         });
-    res.json(reviews);
+    res.json(sorted);
 });
 
 // ── POST /api/reviews ──
-app.post('/api/reviews', (req, res) => {
+app.post('/api/reviews', async (req, res) => {
     const { pachet, rating, descriere, data, user, hwid_hash } = req.body || {};
 
     const ratingNum = Number(rating);
@@ -125,19 +145,26 @@ app.post('/api/reviews', (req, res) => {
     }
 
     // Anti-spam: 1 recenzie / 24h per hwid_hash
-    const reviews = readReviews();
-    const now = Date.now();
-    const lastFromHwid = reviews
-        .filter(r => r.hwid_hash === hwid)
-        .map(r => new Date(r.data || 0).getTime() || 0)
-        .reduce((max, t) => Math.max(max, t), 0);
-
-    if (lastFromHwid && (now - lastFromHwid) < 24 * 60 * 60 * 1000) {
-        const hoursLeft = Math.ceil((24 * 60 * 60 * 1000 - (now - lastFromHwid)) / (60 * 60 * 1000));
-        return res.status(429).json({
-            success: false,
-            error: `Ai deja o recenzie în ultimele 24h. Poți posta din nou peste ${hoursLeft}h.`
-        });
+    try {
+        if (reviewsCol) {
+            const now = Date.now();
+            const last = await reviewsCol.findOne(
+                { hwid_hash: hwid },
+                { sort: { data: -1 } }
+            );
+            if (last) {
+                const lastTime = new Date(last.data || 0).getTime() || 0;
+                if ((now - lastTime) < 24 * 60 * 60 * 1000) {
+                    const hoursLeft = Math.ceil((24 * 60 * 60 * 1000 - (now - lastTime)) / (60 * 60 * 1000));
+                    return res.status(429).json({
+                        success: false,
+                        error: `Ai deja o recenzie în ultimele 24h. Poți posta din nou peste ${hoursLeft}h.`
+                    });
+                }
+            }
+        }
+    } catch (e) {
+        console.error('[Reviews] Eroare anti-spam:', e.message);
     }
 
     const review = {
@@ -152,15 +179,18 @@ app.post('/api/reviews', (req, res) => {
         approved: true,
     };
 
-    reviews.push(review);
-    writeReviews(reviews);
+    try {
+        await writeReview(review);
+    } catch (e) {
+        return res.status(500).json({ success: false, error: 'Eroare salvare recenzie.' });
+    }
 
     res.status(201).json({ success: true, review });
 });
 
 // ── GET /api/stats ──
-app.get('/api/stats', (req, res) => {
-    const reviews = readReviews().filter(r => r.approved !== false);
+app.get('/api/stats', async (req, res) => {
+    const reviews = await readReviews();
     const total = reviews.length;
 
     let sum = 0;
@@ -543,12 +573,9 @@ app.post('/api/admin/block', adminRateLimit, requireAdmin, (req, res) => {
     res.json({ success: true, key, message: 'Cheie stearsa din licente.json.' });
 });
 
-app.listen(PORT, () => {
-    if (!fs.existsSync(REVIEWS_FILE)) {
-        writeReviews([]);
-    }
+app.listen(PORT, async () => {
+    await connectMongo();
     console.log(`[KRSoptim API] Pornit pe portul ${PORT}`);
-    console.log(`[KRSoptim API] Recenzii salvate în: ${REVIEWS_FILE}`);
 });
 
 // ── 404 fallback ──
