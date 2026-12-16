@@ -220,7 +220,7 @@ app.get('/api/health', (req, res) => {
 
 // ── POST /api/activate ──
 app.post('/api/activate', (req, res) => {
-    const { key, hwid } = req.body || {};
+    const { key, hwid, pachet_cerut } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
     if (!hwid) return res.status(400).json({ success: false, error: 'HWID lipseste.' });
 
@@ -239,6 +239,25 @@ app.post('/api/activate', (req, res) => {
     if (!lic.lifetime && lic.expires) {
         if (new Date(lic.expires) < new Date()) {
             return res.status(403).json({ success: false, error: 'Aceasta cheie a expirat.' });
+        }
+    }
+
+    // ── Validare tier cheie vs pachet cerut ──
+    const tierNorm = {
+        'Basic':'Basic','Bronz':'Basic','BRONZ':'Basic',
+        'Mid':'Mid','Silver':'Mid','SILVER':'Mid',
+        'Premium':'Premium','Diamond':'Premium','DIAMOND':'Premium'
+    };
+    const tierCheie = tierNorm[lic.pachet] || 'Basic';
+
+    if (pachet_cerut) {
+        const tierCerut = tierNorm[pachet_cerut] || pachet_cerut;
+        if (tierCheie !== tierCerut) {
+            const numeMap = { 'Basic': 'BRONZ', 'Mid': 'SILVER', 'Premium': 'DIAMOND' };
+            return res.status(403).json({
+                success: false,
+                error: `Cheia este de tip ${numeMap[tierCheie] || tierCheie}. Foloseste butonul ${numeMap[tierCheie] || tierCheie} din Dashboard.`
+            });
         }
     }
 
