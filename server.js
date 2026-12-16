@@ -573,9 +573,17 @@ app.post('/api/admin/block', adminRateLimit, requireAdmin, (req, res) => {
     res.json({ success: true, key, message: 'Cheie stearsa din licente.json.' });
 });
 
-app.listen(PORT, async () => {
-    await connectMongo();
-    console.log(`[KRSoptim API] Pornit pe portul ${PORT}`);
+// ── Pornire server — conecteaza MongoDB mai intai ──
+connectMongo().then(() => {
+    app.listen(PORT, () => {
+        console.log(`[KRSoptim API] Pornit pe portul ${PORT}`);
+    });
+}).catch(e => {
+    console.error('[KRSoptim API] Eroare fatala MongoDB:', e.message);
+    // Porneste serverul chiar daca MongoDB esueaza — recenziile nu vor merge dar restul da
+    app.listen(PORT, () => {
+        console.log(`[KRSoptim API] Pornit pe portul ${PORT} (fara MongoDB)`);
+    });
 });
 
 // ── 404 fallback ──
