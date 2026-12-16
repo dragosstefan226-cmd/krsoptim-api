@@ -554,7 +554,17 @@ app.post('/api/admin/set-hwid', adminRateLimit, requireAdmin, (req, res) => {
     res.json({ success: true, key, hwid_bound: hwid });
 });
 
-// ── POST /api/admin/clear-all ──
+// ── POST /api/admin/delete-review ──
+app.post('/api/admin/delete-review', adminRateLimit, requireAdmin, async (req, res) => {
+    const { id } = req.body || {};
+    if (!id) return res.status(400).json({ success: false, error: 'ID lipseste.' });
+    try {
+        const result = await reviewsCol.deleteOne({ id });
+        res.json({ success: true, deleted: result.deletedCount });
+    } catch (e) {
+        res.status(500).json({ success: false, error: e.message });
+    }
+});
 app.post('/api/admin/clear-all', adminRateLimit, requireAdmin, (req, res) => {
     try {
         const raw = fs.existsSync(LICENTE_FILE)
