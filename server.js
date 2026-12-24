@@ -300,6 +300,32 @@ app.get('/download', (req, res) => {
     res.redirect(302, LATEST_DOWNLOAD);
 });
 
+// ── GET /api/user/license?discord_id=XXX ──
+app.get('/api/user/license', (req, res) => {
+    const { discord_id, username } = req.query;
+    if (!discord_id && !username) return res.status(400).json({ ok: false, error: 'discord_id sau username lipsa.' });
+
+    const licenses = readLicente();
+    for (const [key, lic] of Object.entries(licenses)) {
+        const tag = (lic.discord_tag || '').toLowerCase().trim();
+        const uid = (lic.discord_id || '').trim();
+
+        // cauta dupa ID numeric
+        if (discord_id && uid === discord_id) {
+            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
+        }
+        // cauta dupa username exact
+        if (username && tag === username.toLowerCase().trim()) {
+            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
+        }
+        // cauta daca discord_tag contine username (ex: "drago#1234" contine "drago")
+        if (username && tag.startsWith(username.toLowerCase().trim())) {
+            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
+        }
+    }
+    res.json({ ok: false });
+});
+
 // ── POST /api/auth/discord ──
 app.post('/api/auth/discord', async (req, res) => {
     const { code, redirect_uri } = req.body || {};
