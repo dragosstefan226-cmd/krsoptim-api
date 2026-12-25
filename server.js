@@ -41,12 +41,14 @@ const mongoClient = new MongoClient(MONGO_URI, {
 });
 let db = null;
 let reviewsCol = null;
+let licenteCol = null;
 
 async function connectMongo() {
     try {
         await mongoClient.connect();
         db = mongoClient.db('krsoptim');
         reviewsCol = db.collection('reviews');
+        licenteCol = db.collection('licente');
         console.log('[MongoDB] Conectat cu succes.');
     } catch (e) {
         console.error('[MongoDB] Eroare conectare:', e.message);
@@ -219,12 +221,12 @@ app.get('/api/health', (req, res) => {
 });
 
 // ── POST /api/activate ──
-app.post('/api/activate', (req, res) => {
+app.post('/api/activate', async (req, res) => {
     const { key, hwid, pachet_cerut } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
     if (!hwid) return res.status(400).json({ success: false, error: 'HWID lipseste.' });
 
-    const licenses = readLicente();
+    const licenses = await readLicente();
 
     if (!licenses[key]) {
         return res.status(404).json({ success: false, error: 'Cheie inexistenta. Contacteaza adminul pe Discord.' });
@@ -242,7 +244,6 @@ app.post('/api/activate', (req, res) => {
         }
     }
 
-    // ── Validare tier cheie vs pachet cerut ──
     const tierNorm = {
         'Basic':'Basic','Bronz':'Basic','BRONZ':'Basic',
         'Mid':'Mid','Silver':'Mid','SILVER':'Mid',
@@ -271,7 +272,7 @@ app.post('/api/activate', (req, res) => {
     if (!lic.hwid_bound) {
         lic.hwid_bound = hwid;
         lic.activated_at = new Date().toISOString();
-        try { writeLicente(licenses); } catch (e) { console.error('[Activate] Eroare:', e.message); }
+        try { await writeLicentaDoc(key, lic); } catch (e) { console.error('[Activate] Eroare:', e.message); }
     }
 
     const tierMap = {
@@ -301,24 +302,21 @@ app.get('/download', (req, res) => {
 });
 
 // ── GET /api/user/license?discord_id=XXX ──
-app.get('/api/user/license', (req, res) => {
+app.get('/api/user/license', async (req, res) => {
     const { discord_id, username } = req.query;
     if (!discord_id && !username) return res.status(400).json({ ok: false, error: 'discord_id sau username lipsa.' });
 
-    const licenses = readLicente();
+    const licenses = await readLicente();
     for (const [key, lic] of Object.entries(licenses)) {
         const tag = (lic.discord_tag || '').toLowerCase().trim();
         const uid = (lic.discord_id || '').trim();
 
-        // cauta dupa ID numeric
         if (discord_id && uid === discord_id) {
             return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
         }
-        // cauta dupa username exact
         if (username && tag === username.toLowerCase().trim()) {
             return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
         }
-        // cauta daca discord_tag contine username (ex: "drago#1234" contine "drago")
         if (username && tag.startsWith(username.toLowerCase().trim())) {
             return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
         }
@@ -363,13 +361,25 @@ app.post('/api/auth/discord', async (req, res) => {
         const av = u.avatar || '';
         const uid = u.id || '0';
 
+        const avatarUrl = av
+            ? `https://cdn.discordapp.com/avatars/${uid}/${av}.png?size=128`
+            : `https://cdn.discordapp.com/embed/avatars/${(BigInt(uid) >> 22n) % 6n}.png`;
+
+        // Salveaza avatarul la cheia din MongoDB daca exista
+        if (licenteCol) {
+            try {
+                await licenteCol.updateOne(
+                    { $or: [{ discord_id: uid }, { discord_tag: u.username }] },
+                    { $set: { discord_avatar_url: avatarUrl, discord_id: uid } }
+                );
+            } catch(_) {}
+        }
+
         res.json({
             ok:       true,
             username: u.global_name || u.username || '',
             id:       uid,
-            avatar:   av
-                ? `https://cdn.discordapp.com/avatars/${uid}/${av}.png?size=128`
-                : `https://cdn.discordapp.com/embed/avatars/${(BigInt(uid) >> 22n) % 6n}.png`,
+            avatar:   avatarUrl,
         });
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message });
@@ -401,64 +411,46 @@ function adminRateLimit(req, res, next) {
     next();
 }
 
-// ── Helpers licente ──
-function readLicente() {
+// ── Helpers licente MongoDB ──
+async function readLicente() {
     try {
-        if (!fs.existsSync(LICENTE_FILE)) return {};
-        const raw = fs.readFileSync(LICENTE_FILE, 'utf-8');
-        const data = JSON.parse(raw);
+        if (!licenteCol) return {};
+        const docs = await licenteCol.find({}).toArray();
         const result = {};
-        const tierMap = { Basic: 'Bronz', Mid: 'Silver', Premium: 'Diamond', Preview: 'Preview' };
-        for (const [k, v] of Object.entries(data)) {
-            if (Array.isArray(v)) {
-                v.forEach(key => {
-                    result[key] = { pachet: tierMap[k] || k, lifetime: true, expires: null, hwid_bound: '', discord_tag: '', blocked: false };
-                });
-            } else if (typeof v === 'object' && v !== null) {
-                result[k] = {
-                    pachet:       v.pachet || k,
-                    lifetime:     v.lifetime !== undefined ? v.lifetime : true,
-                    expires:      v.expires || null,
-                    hwid_bound:   v.hwid_bound || '',
-                    discord_tag:  v.discord_tag || '',
-                    blocked:      v.blocked || false,
-                    activated_at: v.activated_at || null,
-                };
-            }
+        for (const doc of docs) {
+            const key = doc.key;
+            if (!key) continue;
+            result[key] = {
+                pachet:       doc.pachet || '',
+                lifetime:     doc.lifetime !== undefined ? doc.lifetime : true,
+                expires:      doc.expires || null,
+                hwid_bound:   doc.hwid_bound || '',
+                discord_tag:  doc.discord_tag || '',
+                discord_id:   doc.discord_id || '',
+                blocked:      doc.blocked || false,
+                activated_at: doc.activated_at || null,
+                created_at:   doc.created_at || null,
+            };
         }
         return result;
     } catch (e) {
-        console.error('[Admin] Eroare citire licente.json:', e.message);
+        console.error('[Licente] Eroare citire MongoDB:', e.message);
         return {};
     }
 }
 
-function writeLicente(normalized) {
-    try {
-        let raw = {};
-        if (fs.existsSync(LICENTE_FILE)) {
-            raw = JSON.parse(fs.readFileSync(LICENTE_FILE, 'utf-8'));
-        }
+async function writeLicentaDoc(key, data) {
+    if (!licenteCol) throw new Error('MongoDB nedisponibil.');
+    await licenteCol.updateOne(
+        { key },
+        { $set: { key, ...data } },
+        { upsert: true }
+    );
+}
 
-        const tierArrayKeys = ['Basic', 'Mid', 'Premium', 'Preview'];
-        const output = {};
-
-        tierArrayKeys.forEach(t => {
-            if (Array.isArray(raw[t])) {
-                const remaining = raw[t].filter(k => !normalized[k]);
-                if (remaining.length) output[t] = remaining;
-            }
-        });
-
-        for (const [key, val] of Object.entries(normalized)) {
-            output[key] = val;
-        }
-
-        fs.writeFileSync(LICENTE_FILE, JSON.stringify(output, null, 2), 'utf-8');
-    } catch (e) {
-        console.error('[Admin] Eroare scriere licente.json:', e.message);
-        throw e;
-    }
+async function deleteLicentaDoc(key) {
+    if (!licenteCol) throw new Error('MongoDB nedisponibil.');
+    await licenteCol.deleteOne({ key });
 }
 
 function genKey(tier) {
@@ -469,14 +461,14 @@ function genKey(tier) {
 }
 
 // ── GET /api/admin/licenses ──
-app.get('/api/admin/licenses', adminRateLimit, requireAdmin, (req, res) => {
-    const licenses = readLicente();
+app.get('/api/admin/licenses', adminRateLimit, requireAdmin, async (req, res) => {
+    const licenses = await readLicente();
     res.json({ success: true, licenses, count: Object.keys(licenses).length });
 });
 
 // ── POST /api/admin/generate ──
-app.post('/api/admin/generate', adminRateLimit, requireAdmin, (req, res) => {
-    const { tier, duration, discord_tag, hwid_bound } = req.body || {};
+app.post('/api/admin/generate', adminRateLimit, requireAdmin, async (req, res) => {
+    const { tier, duration, discord_tag, hwid_bound, discord_id } = req.body || {};
 
     const validTiers = ['Bronz', 'Silver', 'Diamond', 'Basic', 'Mid', 'Premium'];
     if (!validTiers.includes(tier)) {
@@ -488,14 +480,11 @@ app.post('/api/admin/generate', adminRateLimit, requireAdmin, (req, res) => {
         return res.status(400).json({ success: false, error: 'discord_tag este obligatoriu.' });
     }
 
-    const licenses = readLicente();
+    const licenses = await readLicente();
 
     let key;
     let attempts = 0;
-    do {
-        key = genKey(tier);
-        attempts++;
-    } while (licenses[key] && attempts < 20);
+    do { key = genKey(tier); attempts++; } while (licenses[key] && attempts < 20);
 
     if (licenses[key]) {
         return res.status(500).json({ success: false, error: 'Nu s-a putut genera o cheie unica.' });
@@ -504,8 +493,7 @@ app.post('/api/admin/generate', adminRateLimit, requireAdmin, (req, res) => {
     let expires = null;
     let lifetime = false;
     if (duration === 'lifetime' || !duration) {
-        lifetime = true;
-        expires = null;
+        lifetime = true; expires = null;
     } else {
         const days = parseInt(duration, 10);
         if (isNaN(days) || days <= 0) {
@@ -515,42 +503,41 @@ app.post('/api/admin/generate', adminRateLimit, requireAdmin, (req, res) => {
         lifetime = false;
     }
 
-    licenses[key] = {
+    const licDoc = {
         pachet:       tier,
         lifetime,
         expires,
         hwid_bound:   hwid_bound || '',
         discord_tag:  tag,
+        discord_id:   typeof discord_id === 'string' ? discord_id.trim() : '',
         blocked:      false,
         created_at:   new Date().toISOString(),
         activated_at: hwid_bound ? new Date().toISOString() : null,
     };
 
     try {
-        writeLicente(licenses);
+        await writeLicentaDoc(key, licDoc);
     } catch (e) {
-        return res.status(500).json({ success: false, error: 'Eroare scriere licente.json: ' + e.message });
+        return res.status(500).json({ success: false, error: 'Eroare scriere MongoDB: ' + e.message });
     }
 
-    console.log(`[Admin] Cheie generata: ${key} | ${tier} | ${lifetime ? 'Lifetime' : duration + ' zile'} | ${tag || '-'}`);
-    res.status(201).json({ success: true, key, license: licenses[key] });
+    console.log(`[Admin] Cheie generata: ${key} | ${tier} | ${lifetime ? 'Lifetime' : duration + ' zile'} | ${tag}`);
+    res.status(201).json({ success: true, key, license: licDoc });
 });
 
 // ── POST /api/admin/reset-hwid ──
-app.post('/api/admin/reset-hwid', adminRateLimit, requireAdmin, (req, res) => {
+app.post('/api/admin/reset-hwid', adminRateLimit, requireAdmin, async (req, res) => {
     const { key } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
 
-    const licenses = readLicente();
+    const licenses = await readLicente();
     if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
 
     const oldHwid = licenses[key].hwid_bound;
     licenses[key].hwid_bound = '';
     licenses[key].activated_at = null;
 
-    try {
-        writeLicente(licenses);
-    } catch (e) {
+    try { await writeLicentaDoc(key, licenses[key]); } catch (e) {
         return res.status(500).json({ success: false, error: 'Eroare scriere.' });
     }
 
@@ -559,25 +546,39 @@ app.post('/api/admin/reset-hwid', adminRateLimit, requireAdmin, (req, res) => {
 });
 
 // ── POST /api/admin/set-hwid ──
-app.post('/api/admin/set-hwid', adminRateLimit, requireAdmin, (req, res) => {
+app.post('/api/admin/set-hwid', adminRateLimit, requireAdmin, async (req, res) => {
     const { key, hwid } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
     if (!hwid) return res.status(400).json({ success: false, error: 'HWID-ul lipseste.' });
 
-    const licenses = readLicente();
+    const licenses = await readLicente();
     if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
 
     licenses[key].hwid_bound = hwid;
     licenses[key].activated_at = new Date().toISOString();
 
-    try {
-        writeLicente(licenses);
-    } catch (e) {
+    try { await writeLicentaDoc(key, licenses[key]); } catch (e) {
         return res.status(500).json({ success: false, error: 'Eroare scriere.' });
     }
 
     console.log(`[Admin] HWID setat manual: ${key} → ${hwid}`);
     res.json({ success: true, key, hwid_bound: hwid });
+});
+
+// ── POST /api/admin/block ──
+app.post('/api/admin/block', adminRateLimit, requireAdmin, async (req, res) => {
+    const { key } = req.body || {};
+    if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
+
+    const licenses = await readLicente();
+    if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
+
+    try { await deleteLicentaDoc(key); } catch (e) {
+        return res.status(500).json({ success: false, error: 'Eroare stergere.' });
+    }
+
+    console.log(`[Admin] Cheie blocata si stearsa: ${key}`);
+    res.json({ success: true, key, message: 'Cheie stearsa din MongoDB.' });
 });
 
 // ── POST /api/admin/delete-review ──
@@ -591,41 +592,16 @@ app.post('/api/admin/delete-review', adminRateLimit, requireAdmin, async (req, r
         res.status(500).json({ success: false, error: e.message });
     }
 });
-app.post('/api/admin/clear-all', adminRateLimit, requireAdmin, (req, res) => {
+
+// ── POST /api/admin/clear-all ──
+app.post('/api/admin/clear-all', adminRateLimit, requireAdmin, async (req, res) => {
     try {
-        const raw = fs.existsSync(LICENTE_FILE)
-            ? JSON.parse(fs.readFileSync(LICENTE_FILE, 'utf-8'))
-            : {};
-        const output = {};
-        ['Basic','Mid','Premium','Preview'].forEach(t => {
-            if (Array.isArray(raw[t])) output[t] = [];
-        });
-        fs.writeFileSync(LICENTE_FILE, JSON.stringify(output, null, 2), 'utf-8');
-        console.log('[Admin] Toate cheile sterse.');
+        await licenteCol.deleteMany({});
+        console.log('[Admin] Toate cheile sterse din MongoDB.');
         res.json({ success: true });
     } catch(e) {
         res.status(500).json({ success: false, error: e.message });
     }
-});
-
-// ── POST /api/admin/block ──
-app.post('/api/admin/block', adminRateLimit, requireAdmin, (req, res) => {
-    const { key } = req.body || {};
-    if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
-
-    const licenses = readLicente();
-    if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
-
-    delete licenses[key];
-
-    try {
-        writeLicente(licenses);
-    } catch (e) {
-        return res.status(500).json({ success: false, error: 'Eroare scriere.' });
-    }
-
-    console.log(`[Admin] Cheie blocata si stearsa: ${key}`);
-    res.json({ success: true, key, message: 'Cheie stearsa din licente.json.' });
 });
 
 // ── Pornire server — conecteaza MongoDB mai intai ──
