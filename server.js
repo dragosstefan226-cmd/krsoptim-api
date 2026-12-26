@@ -456,7 +456,7 @@ app.post('/api/activate', async (req, res) => {
 app.get('/api/version', (req, res) => {
     res.json({
         version: '2.6.0',
-        changelog: 'Optimizari noi: MPO OFF, USB Suspend OFF, Delivery Optimization OFF, imbunatatiri majore v2.6.0',
+        changelog: 'v2.6.0: Game Booster Live, 220+ jocuri detectate automat, FiveM Cache Cleaner, Timer Resolution 0.5ms, RAM cleanup automat la lansare joc.',
         download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/KRSoptim.exe'
     });
 });
