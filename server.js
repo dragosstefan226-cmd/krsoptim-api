@@ -34,6 +34,31 @@ const PORT = process.env.PORT || 3001;
 const LICENTE_FILE  = path.join(__dirname, '..', '..', 'licente.json');
 const ADMIN_PASS    = process.env.KRS_ADMIN_PASS || 'KRSoptim1923';
 const MONGO_URI     = process.env.MONGODB_URI || 'mongodb+srv://dragosstefan800_db_user:smpG9I9X291toTFF@krsoptim.kqyk4xc.mongodb.net/';
+const STRIPE_SECRET = process.env.STRIPE_SECRET_KEY || '';
+const GMAIL_USER    = 'dragosstefan800@gmail.com';
+const GMAIL_PASS    = process.env.GMAIL_APP_PASS || '';
+const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || '';
+
+// ── Stripe ──
+const Stripe = require('stripe');
+const stripe = STRIPE_SECRET ? Stripe(STRIPE_SECRET) : null;
+
+// ── Nodemailer ──
+const nodemailer = require('nodemailer');
+function getMailer() {
+    return nodemailer.createTransport({
+        service: 'gmail',
+        auth: { user: GMAIL_USER, pass: GMAIL_PASS }
+    });
+}
+
+// ── Produse Stripe (Price IDs) ──
+// Le creezi din Stripe Dashboard → Products
+const STRIPE_PRICES = {
+    Bronz:   process.env.STRIPE_PRICE_BRONZ   || '',
+    Silver:  process.env.STRIPE_PRICE_SILVER  || '',
+    Diamond: process.env.STRIPE_PRICE_DIAMOND || '',
+};
 
 // ── MongoDB client ──
 const mongoClient = new MongoClient(MONGO_URI, {
@@ -220,6 +245,147 @@ app.get('/api/health', (req, res) => {
     res.json({ ok: true, service: 'krsoptim-api' });
 });
 
+// ── POST /api/stripe/create-checkout ──
+// Clientul trimite { tier, email } => primeste URL de plata Stripe
+app.post('/api/stripe/create-checkout', async (req, res) => {
+    if (!stripe) return res.status(500).json({ ok: false, error: 'Stripe neconfigurat.' });
+    const { tier, email, discord_tag } = req.body || {};
+
+    const tierMap = { Bronz: 'Bronz', Silver: 'Silver', Diamond: 'Diamond',
+                      BRONZ: 'Bronz', SILVER: 'Silver', DIAMOND: 'Diamond' };
+    const t = tierMap[tier];
+    if (!t) return res.status(400).json({ ok: false, error: 'Tier invalid.' });
+    if (!email || !email.includes('@')) return res.status(400).json({ ok: false, error: 'Email invalid.' });
+
+    const priceId = STRIPE_PRICES[t];
+    if (!priceId) return res.status(500).json({ ok: false, error: `Price ID pentru ${t} neconfigurat.` });
+
+    try {
+        const session = await stripe.checkout.sessions.create({
+            mode: 'payment',
+            payment_method_types: ['card'],
+            customer_email: email,
+            line_items: [{ price: priceId, quantity: 1 }],
+            metadata: { tier: t, discord_tag: discord_tag || '', email },
+            success_url: 'https://krsoptim.rf.gd/?payment=success',
+            cancel_url:  'https://krsoptim.rf.gd/?payment=cancel',
+        });
+        res.json({ ok: true, url: session.url });
+    } catch (e) {
+        res.status(500).json({ ok: false, error: e.message });
+    }
+});
+
+// ── POST /api/stripe/webhook ──
+// Stripe trimite event dupa plata reusita
+app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
+    if (!stripe) return res.status(500).send('Stripe neconfigurat.');
+
+    let event;
+    try {
+        if (STRIPE_WEBHOOK_SECRET) {
+            event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], STRIPE_WEBHOOK_SECRET);
+        } else {
+            event = JSON.parse(req.body);
+        }
+    } catch (e) {
+        console.error('[Stripe Webhook] Eroare:', e.message);
+        return res.status(400).send(`Webhook error: ${e.message}`);
+    }
+
+    if (event.type === 'checkout.session.completed') {
+        const session = event.data.object;
+        const { tier, discord_tag, email } = session.metadata || {};
+
+        console.log(`[Stripe] Plata reusita: ${tier} | ${email} | ${discord_tag}`);
+
+        // Genereaza cheie noua
+        const tierNorm = { Bronz: 'Bronz', Silver: 'Silver', Diamond: 'Diamond' };
+        const t = tierNorm[tier] || 'Bronz';
+
+        try {
+            // Genereaza cheie unica
+            const crypto = require('crypto');
+            const prefixMap = { Bronz: 'BRZ', Silver: 'SLV', Diamond: 'DMD' };
+            const p = prefixMap[t];
+            const rnd = () => crypto.randomBytes(2).toString('hex').toUpperCase();
+            const key = `KRS-${p}-${rnd()}-${rnd()}-${rnd()}`;
+
+            // Salveaza in MongoDB
+            const licDoc = {
+                pachet: t,
+                lifetime: true,
+                expires: null,
+                hwid_bound: '',
+                discord_tag: discord_tag || '',
+                discord_id: '',
+                blocked: false,
+                created_at: new Date().toISOString(),
+                activated_at: null,
+                stripe_payment: session.id,
+                buyer_email: email,
+            };
+            await writeLicentaDoc(key, licDoc);
+            console.log(`[Stripe] Cheie generata: ${key}`);
+
+            // Trimite email cu cheia
+            if (GMAIL_PASS && email) {
+                const mailer = getMailer();
+                await mailer.sendMail({
+                    from: `"KRSoptim" <${GMAIL_USER}>`,
+                    to: email,
+                    subject: `🎮 Cheia ta KRSoptim ${t} — ${key}`,
+                    html: `
+                        <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;background:#06060e;color:#e2e8f8;padding:32px;border-radius:16px;">
+                            <div style="text-align:center;margin-bottom:24px">
+                                <h1 style="color:#00aaff;font-size:28px;margin:0">KRS<span style="color:#fff">optim</span></h1>
+                                <p style="color:#5a6480;font-size:13px;margin-top:4px">Performance Suite · Gaming Edition</p>
+                            </div>
+                            <h2 style="color:#fff;font-size:20px">Mulțumim pentru achiziție! 🎉</h2>
+                            <p style="color:#8891b0;font-size:14px;line-height:1.7">
+                                Ai achiziționat pachetul <strong style="color:#00aaff">${t.toUpperCase()}</strong>.<br>
+                                Cheia ta de licență este:
+                            </p>
+                            <div style="background:#0d0d1a;border:1.5px solid rgba(0,170,255,.3);border-radius:12px;padding:20px;text-align:center;margin:20px 0">
+                                <code style="font-size:20px;font-weight:bold;color:#00aaff;letter-spacing:2px">${key}</code>
+                            </div>
+                            <p style="color:#8891b0;font-size:13px;line-height:1.7">
+                                <strong style="color:#fff">Cum activezi:</strong><br>
+                                1. Descarcă KRSoptim de pe <a href="https://krsoptim.rf.gd" style="color:#00aaff">krsoptim.rf.gd</a><br>
+                                2. Deschide aplicația ca Administrator<br>
+                                3. Introdu cheia în câmpul de activare<br>
+                                4. Apasă Apply și dă Restart
+                            </p>
+                            <p style="color:#5a6480;font-size:12px;margin-top:24px">
+                                Licența este permanentă și legată de hardware-ul tău (HWID).<br>
+                                Support: <a href="https://discord.gg/4n3AafX5XX" style="color:#00aaff">Discord KRSoptim</a>
+                            </p>
+                        </div>
+                    `
+                });
+                console.log(`[Stripe] Email trimis la ${email}`);
+            }
+        } catch (e) {
+            console.error('[Stripe] Eroare generare cheie/email:', e.message);
+        }
+    }
+
+    res.json({ received: true });
+});
+
+// ── GET /api/stripe/prices ──
+app.get('/api/stripe/prices', (req, res) => {
+    res.json({
+        ok: true,
+        publishable_key: 'pk_live_51UqIBfHcReo8sEl5C8bQ5AcAINP7jHxwb9qB3Gm8kvTVPxytDik5XcpbscdTHFhHiabrFCZLiwEsRGTSnkBgcOtw00ECF5Pgx6',
+        prices: {
+            Bronz:   { lei: 25, price_id: STRIPE_PRICES.Bronz },
+            Silver:  { lei: 50, price_id: STRIPE_PRICES.Silver },
+            Diamond: { lei: 100, price_id: STRIPE_PRICES.Diamond },
+        }
+    });
+});
+
 // ── POST /api/activate ──
 app.post('/api/activate', async (req, res) => {
     const { key, hwid, pachet_cerut } = req.body || {};
@@ -289,14 +455,14 @@ app.post('/api/activate', async (req, res) => {
 // ── GET /api/version ──
 app.get('/api/version', (req, res) => {
     res.json({
-        version: '2.5.0',
-        changelog: 'Optimizari noi: MPO OFF, USB Suspend OFF, Delivery Optimization OFF, imbunatatiri majore v2.5.0',
-        download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.5.0/KRSoptim.exe'
+        version: '2.6.0',
+        changelog: 'Optimizari noi: MPO OFF, USB Suspend OFF, Delivery Optimization OFF, imbunatatiri majore v2.6.0',
+        download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/KRSoptim.exe'
     });
 });
 
 // ── GET /download — redirect la cel mai recent release ──
-const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.5.0/KRSoptim.exe';
+const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/KRSoptim.exe';
 app.get('/download', (req, res) => {
     res.redirect(302, LATEST_DOWNLOAD);
 });
