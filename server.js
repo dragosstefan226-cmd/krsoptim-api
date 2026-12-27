@@ -457,12 +457,12 @@ app.get('/api/version', (req, res) => {
     res.json({
         version: '2.6.0',
         changelog: 'v2.6.0: Game Booster Live, 220+ jocuri detectate automat, FiveM Cache Cleaner, Timer Resolution 0.5ms, RAM cleanup automat la lansare joc.',
-        download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/krsoptim.exe'
+        download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/KRSoptim.exe'
     });
 });
 
 // ── GET /download — redirect la cel mai recent release ──
-const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/krsoptim.exe';
+const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.6.0/KRSoptim.exe';
 app.get('/download', (req, res) => {
     res.redirect(302, LATEST_DOWNLOAD);
 });
