@@ -267,8 +267,8 @@ app.post('/api/stripe/create-checkout', async (req, res) => {
             customer_email: email,
             line_items: [{ price: priceId, quantity: 1 }],
             metadata: { tier: t, discord_tag: discord_tag || '', email },
-            success_url: 'https://krsoptim.rf.gd/?payment=success',
-            cancel_url:  'https://krsoptim.rf.gd/?payment=cancel',
+            success_url: 'https://krsoptim.com/?payment=success',
+            cancel_url:  'https://krsoptim.com/?payment=cancel',
         });
         res.json({ ok: true, url: session.url });
     } catch (e) {
@@ -351,14 +351,14 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
                             </div>
                             <p style="color:#8891b0;font-size:13px;line-height:1.7">
                                 <strong style="color:#fff">Cum activezi:</strong><br>
-                                1. Descarcă KRSoptim de pe <a href="https://krsoptim.rf.gd" style="color:#00aaff">krsoptim.rf.gd</a><br>
+                                1. Descarcă KRSoptim de pe <a href="https://krsoptim.com" style="color:#00aaff">krsoptim.com</a><br>
                                 2. Deschide aplicația ca Administrator<br>
                                 3. Introdu cheia în câmpul de activare<br>
                                 4. Apasă Apply și dă Restart
                             </p>
                             <p style="color:#5a6480;font-size:12px;margin-top:24px">
                                 Licența este permanentă și legată de hardware-ul tău (HWID).<br>
-                                Support: <a href="https://discord.gg/4n3AafX5XX" style="color:#00aaff">Discord KRSoptim</a>
+                                Support: <a href="https://discord.gg/krsoptim" style="color:#00aaff">Discord KRSoptim</a>
                             </p>
                         </div>
                     `
