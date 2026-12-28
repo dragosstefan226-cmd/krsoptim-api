@@ -26,59 +26,13 @@ const helmet  = require('helmet');
 const fs      = require('fs');
 const path    = require('path');
 const crypto  = require('crypto');
-const { MongoClient, ServerApiVersion } = require('mongodb');
 
 const app  = express();
 const PORT = process.env.PORT || 3001;
 
+const REVIEWS_FILE  = path.join(__dirname, 'reviews.json');
 const LICENTE_FILE  = path.join(__dirname, '..', '..', 'licente.json');
 const ADMIN_PASS    = process.env.KRS_ADMIN_PASS || 'KRSoptim1923';
-const MONGO_URI     = process.env.MONGODB_URI || 'mongodb+srv://dragosstefan800_db_user:smpG9I9X291toTFF@krsoptim.kqyk4xc.mongodb.net/';
-const STRIPE_SECRET = process.env.STRIPE_SECRET_KEY || '';
-const GMAIL_USER    = 'dragosstefan800@gmail.com';
-const GMAIL_PASS    = process.env.GMAIL_APP_PASS || '';
-const STRIPE_WEBHOOK_SECRET = process.env.STRIPE_WEBHOOK_SECRET || '';
-
-// ── Stripe ──
-const Stripe = require('stripe');
-const stripe = STRIPE_SECRET ? Stripe(STRIPE_SECRET) : null;
-
-// ── Nodemailer ──
-const nodemailer = require('nodemailer');
-function getMailer() {
-    return nodemailer.createTransport({
-        service: 'gmail',
-        auth: { user: GMAIL_USER, pass: GMAIL_PASS }
-    });
-}
-
-// ── Produse Stripe (Price IDs) ──
-// Le creezi din Stripe Dashboard → Products
-const STRIPE_PRICES = {
-    Bronz:   process.env.STRIPE_PRICE_BRONZ   || '',
-    Silver:  process.env.STRIPE_PRICE_SILVER  || '',
-    Diamond: process.env.STRIPE_PRICE_DIAMOND || '',
-};
-
-// ── MongoDB client ──
-const mongoClient = new MongoClient(MONGO_URI, {
-    serverApi: { version: ServerApiVersion.v1, strict: true, deprecationErrors: true }
-});
-let db = null;
-let reviewsCol = null;
-let licenteCol = null;
-
-async function connectMongo() {
-    try {
-        await mongoClient.connect();
-        db = mongoClient.db('krsoptim');
-        reviewsCol = db.collection('reviews');
-        licenteCol = db.collection('licente');
-        console.log('[MongoDB] Conectat cu succes.');
-    } catch (e) {
-        console.error('[MongoDB] Eroare conectare:', e.message);
-    }
-}
 
 // ── Pachete valide ──
 const VALID_PACKAGES = ['Basic', 'Mid', 'Premium', 'BRONZ', 'SILVER', 'DIAMOND', 'Bronz', 'Silver', 'Diamond'];
@@ -88,20 +42,19 @@ app.use(cors({ origin: '*' }));
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(express.json({ limit: '50kb' }));
 
-// ── Helpers reviews MongoDB ──
-async function readReviews() {
+// ── Helpers ──
+function readReviews() {
     try {
-        if (!reviewsCol) return [];
-        return await reviewsCol.find({ approved: { $ne: false } }).toArray();
-    } catch (e) {
-        console.error('[Reviews] Eroare citire:', e.message);
+        const raw = fs.readFileSync(REVIEWS_FILE, 'utf-8');
+        const data = JSON.parse(raw);
+        return Array.isArray(data) ? data : [];
+    } catch {
         return [];
     }
 }
 
-async function writeReview(review) {
-    if (!reviewsCol) throw new Error('MongoDB nedisponibil.');
-    await reviewsCol.insertOne(review);
+function writeReviews(reviews) {
+    fs.writeFileSync(REVIEWS_FILE, JSON.stringify(reviews, null, 2), 'utf-8');
 }
 
 function makeId() {
@@ -129,20 +82,20 @@ function packageCategory(pachet) {
 }
 
 // ── GET /api/reviews ──
-app.get('/api/reviews', async (req, res) => {
-    const reviews = await readReviews();
-    const sorted = reviews
+app.get('/api/reviews', (req, res) => {
+    const reviews = readReviews()
+        .filter(r => r.approved !== false)
         .sort((a, b) => {
             const da = new Date(a.data || 0).getTime() || 0;
             const db = new Date(b.data || 0).getTime() || 0;
             if (db !== da) return db - da;
             return String(b.id || '').localeCompare(String(a.id || ''));
         });
-    res.json(sorted);
+    res.json(reviews);
 });
 
 // ── POST /api/reviews ──
-app.post('/api/reviews', async (req, res) => {
+app.post('/api/reviews', (req, res) => {
     const { pachet, rating, descriere, data, user, hwid_hash } = req.body || {};
 
     const ratingNum = Number(rating);
@@ -172,26 +125,19 @@ app.post('/api/reviews', async (req, res) => {
     }
 
     // Anti-spam: 1 recenzie / 24h per hwid_hash
-    try {
-        if (reviewsCol) {
-            const now = Date.now();
-            const last = await reviewsCol.findOne(
-                { hwid_hash: hwid },
-                { sort: { data: -1 } }
-            );
-            if (last) {
-                const lastTime = new Date(last.data || 0).getTime() || 0;
-                if ((now - lastTime) < 24 * 60 * 60 * 1000) {
-                    const hoursLeft = Math.ceil((24 * 60 * 60 * 1000 - (now - lastTime)) / (60 * 60 * 1000));
-                    return res.status(429).json({
-                        success: false,
-                        error: `Ai deja o recenzie în ultimele 24h. Poți posta din nou peste ${hoursLeft}h.`
-                    });
-                }
-            }
-        }
-    } catch (e) {
-        console.error('[Reviews] Eroare anti-spam:', e.message);
+    const reviews = readReviews();
+    const now = Date.now();
+    const lastFromHwid = reviews
+        .filter(r => r.hwid_hash === hwid)
+        .map(r => new Date(r.data || 0).getTime() || 0)
+        .reduce((max, t) => Math.max(max, t), 0);
+
+    if (lastFromHwid && (now - lastFromHwid) < 24 * 60 * 60 * 1000) {
+        const hoursLeft = Math.ceil((24 * 60 * 60 * 1000 - (now - lastFromHwid)) / (60 * 60 * 1000));
+        return res.status(429).json({
+            success: false,
+            error: `Ai deja o recenzie în ultimele 24h. Poți posta din nou peste ${hoursLeft}h.`
+        });
     }
 
     const review = {
@@ -206,18 +152,15 @@ app.post('/api/reviews', async (req, res) => {
         approved: true,
     };
 
-    try {
-        await writeReview(review);
-    } catch (e) {
-        return res.status(500).json({ success: false, error: 'Eroare salvare recenzie.' });
-    }
+    reviews.push(review);
+    writeReviews(reviews);
 
     res.status(201).json({ success: true, review });
 });
 
 // ── GET /api/stats ──
-app.get('/api/stats', async (req, res) => {
-    const reviews = await readReviews();
+app.get('/api/stats', (req, res) => {
+    const reviews = readReviews().filter(r => r.approved !== false);
     const total = reviews.length;
 
     let sum = 0;
@@ -245,154 +188,13 @@ app.get('/api/health', (req, res) => {
     res.json({ ok: true, service: 'krsoptim-api' });
 });
 
-// ── POST /api/stripe/create-checkout ──
-// Clientul trimite { tier, email } => primeste URL de plata Stripe
-app.post('/api/stripe/create-checkout', async (req, res) => {
-    if (!stripe) return res.status(500).json({ ok: false, error: 'Stripe neconfigurat.' });
-    const { tier, email, discord_tag } = req.body || {};
-
-    const tierMap = { Bronz: 'Bronz', Silver: 'Silver', Diamond: 'Diamond',
-                      BRONZ: 'Bronz', SILVER: 'Silver', DIAMOND: 'Diamond' };
-    const t = tierMap[tier];
-    if (!t) return res.status(400).json({ ok: false, error: 'Tier invalid.' });
-    if (!email || !email.includes('@')) return res.status(400).json({ ok: false, error: 'Email invalid.' });
-
-    const priceId = STRIPE_PRICES[t];
-    if (!priceId) return res.status(500).json({ ok: false, error: `Price ID pentru ${t} neconfigurat.` });
-
-    try {
-        const session = await stripe.checkout.sessions.create({
-            mode: 'payment',
-            payment_method_types: ['card'],
-            customer_email: email,
-            line_items: [{ price: priceId, quantity: 1 }],
-            metadata: { tier: t, discord_tag: discord_tag || '', email },
-            success_url: 'https://krsoptim.com/?payment=success',
-            cancel_url:  'https://krsoptim.com/?payment=cancel',
-        });
-        res.json({ ok: true, url: session.url });
-    } catch (e) {
-        res.status(500).json({ ok: false, error: e.message });
-    }
-});
-
-// ── POST /api/stripe/webhook ──
-// Stripe trimite event dupa plata reusita
-app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async (req, res) => {
-    if (!stripe) return res.status(500).send('Stripe neconfigurat.');
-
-    let event;
-    try {
-        if (STRIPE_WEBHOOK_SECRET) {
-            event = stripe.webhooks.constructEvent(req.body, req.headers['stripe-signature'], STRIPE_WEBHOOK_SECRET);
-        } else {
-            event = JSON.parse(req.body);
-        }
-    } catch (e) {
-        console.error('[Stripe Webhook] Eroare:', e.message);
-        return res.status(400).send(`Webhook error: ${e.message}`);
-    }
-
-    if (event.type === 'checkout.session.completed') {
-        const session = event.data.object;
-        const { tier, discord_tag, email } = session.metadata || {};
-
-        console.log(`[Stripe] Plata reusita: ${tier} | ${email} | ${discord_tag}`);
-
-        // Genereaza cheie noua
-        const tierNorm = { Bronz: 'Bronz', Silver: 'Silver', Diamond: 'Diamond' };
-        const t = tierNorm[tier] || 'Bronz';
-
-        try {
-            // Genereaza cheie unica
-            const crypto = require('crypto');
-            const prefixMap = { Bronz: 'BRZ', Silver: 'SLV', Diamond: 'DMD' };
-            const p = prefixMap[t];
-            const rnd = () => crypto.randomBytes(2).toString('hex').toUpperCase();
-            const key = `KRS-${p}-${rnd()}-${rnd()}-${rnd()}`;
-
-            // Salveaza in MongoDB
-            const licDoc = {
-                pachet: t,
-                lifetime: true,
-                expires: null,
-                hwid_bound: '',
-                discord_tag: discord_tag || '',
-                discord_id: '',
-                blocked: false,
-                created_at: new Date().toISOString(),
-                activated_at: null,
-                stripe_payment: session.id,
-                buyer_email: email,
-            };
-            await writeLicentaDoc(key, licDoc);
-            console.log(`[Stripe] Cheie generata: ${key}`);
-
-            // Trimite email cu cheia
-            if (GMAIL_PASS && email) {
-                const mailer = getMailer();
-                await mailer.sendMail({
-                    from: `"KRSoptim" <${GMAIL_USER}>`,
-                    to: email,
-                    subject: `🎮 Cheia ta KRSoptim ${t} — ${key}`,
-                    html: `
-                        <div style="font-family:Arial,sans-serif;max-width:560px;margin:0 auto;background:#06060e;color:#e2e8f8;padding:32px;border-radius:16px;">
-                            <div style="text-align:center;margin-bottom:24px">
-                                <h1 style="color:#00aaff;font-size:28px;margin:0">KRS<span style="color:#fff">optim</span></h1>
-                                <p style="color:#5a6480;font-size:13px;margin-top:4px">Performance Suite · Gaming Edition</p>
-                            </div>
-                            <h2 style="color:#fff;font-size:20px">Mulțumim pentru achiziție! 🎉</h2>
-                            <p style="color:#8891b0;font-size:14px;line-height:1.7">
-                                Ai achiziționat pachetul <strong style="color:#00aaff">${t.toUpperCase()}</strong>.<br>
-                                Cheia ta de licență este:
-                            </p>
-                            <div style="background:#0d0d1a;border:1.5px solid rgba(0,170,255,.3);border-radius:12px;padding:20px;text-align:center;margin:20px 0">
-                                <code style="font-size:20px;font-weight:bold;color:#00aaff;letter-spacing:2px">${key}</code>
-                            </div>
-                            <p style="color:#8891b0;font-size:13px;line-height:1.7">
-                                <strong style="color:#fff">Cum activezi:</strong><br>
-                                1. Descarcă KRSoptim de pe <a href="https://krsoptim.com" style="color:#00aaff">krsoptim.com</a><br>
-                                2. Deschide aplicația ca Administrator<br>
-                                3. Introdu cheia în câmpul de activare<br>
-                                4. Apasă Apply și dă Restart
-                            </p>
-                            <p style="color:#5a6480;font-size:12px;margin-top:24px">
-                                Licența este permanentă și legată de hardware-ul tău (HWID).<br>
-                                Support: <a href="https://discord.gg/krsoptim" style="color:#00aaff">Discord KRSoptim</a>
-                            </p>
-                        </div>
-                    `
-                });
-                console.log(`[Stripe] Email trimis la ${email}`);
-            }
-        } catch (e) {
-            console.error('[Stripe] Eroare generare cheie/email:', e.message);
-        }
-    }
-
-    res.json({ received: true });
-});
-
-// ── GET /api/stripe/prices ──
-app.get('/api/stripe/prices', (req, res) => {
-    res.json({
-        ok: true,
-        publishable_key: 'pk_live_51UqIBfHcReo8sEl5C8bQ5AcAINP7jHxwb9qB3Gm8kvTVPxytDik5XcpbscdTHFhHiabrFCZLiwEsRGTSnkBgcOtw00ECF5Pgx6',
-        prices: {
-            Bronz:   { lei: 25, price_id: STRIPE_PRICES.Bronz },
-            Silver:  { lei: 50, price_id: STRIPE_PRICES.Silver },
-            Diamond: { lei: 100, price_id: STRIPE_PRICES.Diamond },
-        }
-    });
-});
-
 // ── POST /api/activate ──
-app.post('/api/activate', async (req, res) => {
-    const { key, hwid, pachet_cerut } = req.body || {};
+app.post('/api/activate', (req, res) => {
+    const { key, hwid } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
     if (!hwid) return res.status(400).json({ success: false, error: 'HWID lipseste.' });
 
-    const licenses = await readLicente();
+    const licenses = readLicente();
 
     if (!licenses[key]) {
         return res.status(404).json({ success: false, error: 'Cheie inexistenta. Contacteaza adminul pe Discord.' });
@@ -410,24 +212,6 @@ app.post('/api/activate', async (req, res) => {
         }
     }
 
-    const tierNorm = {
-        'Basic':'Basic','Bronz':'Basic','BRONZ':'Basic',
-        'Mid':'Mid','Silver':'Mid','SILVER':'Mid',
-        'Premium':'Premium','Diamond':'Premium','DIAMOND':'Premium'
-    };
-    const tierCheie = tierNorm[lic.pachet] || 'Basic';
-
-    if (pachet_cerut) {
-        const tierCerut = tierNorm[pachet_cerut] || pachet_cerut;
-        if (tierCheie !== tierCerut) {
-            const numeMap = { 'Basic': 'BRONZ', 'Mid': 'SILVER', 'Premium': 'DIAMOND' };
-            return res.status(403).json({
-                success: false,
-                error: `Cheia este de tip ${numeMap[tierCheie] || tierCheie}. Foloseste butonul ${numeMap[tierCheie] || tierCheie} din Dashboard.`
-            });
-        }
-    }
-
     if (lic.hwid_bound && lic.hwid_bound !== hwid) {
         return res.status(403).json({
             success: false,
@@ -438,7 +222,7 @@ app.post('/api/activate', async (req, res) => {
     if (!lic.hwid_bound) {
         lic.hwid_bound = hwid;
         lic.activated_at = new Date().toISOString();
-        try { await writeLicentaDoc(key, lic); } catch (e) { console.error('[Activate] Eroare:', e.message); }
+        try { writeLicente(licenses); } catch (e) { console.error('[Activate] Eroare:', e.message); }
     }
 
     const tierMap = {
@@ -455,39 +239,16 @@ app.post('/api/activate', async (req, res) => {
 // ── GET /api/version ──
 app.get('/api/version', (req, res) => {
     res.json({
-        version: '2.6.0',
-        changelog: 'v2.6.0: Game Booster Live, 220+ jocuri detectate automat, FiveM Cache Cleaner, Timer Resolution 0.5ms, RAM cleanup automat la lansare joc.',
-        download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/2.6.0/KRSoptim.exe'
+        version: '2.5.0',
+        changelog: 'Optimizari noi: MPO OFF, USB Suspend OFF, Delivery Optimization OFF, imbunatatiri majore v2.5.0',
+        download_url: 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.5.0/KRSoptim.exe'
     });
 });
 
 // ── GET /download — redirect la cel mai recent release ──
-const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/2.6.0/KRSoptim.exe';
+const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.5.0/KRSoptim.exe';
 app.get('/download', (req, res) => {
     res.redirect(302, LATEST_DOWNLOAD);
-});
-
-// ── GET /api/user/license?discord_id=XXX ──
-app.get('/api/user/license', async (req, res) => {
-    const { discord_id, username } = req.query;
-    if (!discord_id && !username) return res.status(400).json({ ok: false, error: 'discord_id sau username lipsa.' });
-
-    const licenses = await readLicente();
-    for (const [key, lic] of Object.entries(licenses)) {
-        const tag = (lic.discord_tag || '').toLowerCase().trim();
-        const uid = (lic.discord_id || '').trim();
-
-        if (discord_id && uid === discord_id) {
-            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
-        }
-        if (username && tag === username.toLowerCase().trim()) {
-            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
-        }
-        if (username && tag.startsWith(username.toLowerCase().trim())) {
-            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
-        }
-    }
-    res.json({ ok: false });
 });
 
 // ── POST /api/auth/discord ──
@@ -527,25 +288,13 @@ app.post('/api/auth/discord', async (req, res) => {
         const av = u.avatar || '';
         const uid = u.id || '0';
 
-        const avatarUrl = av
-            ? `https://cdn.discordapp.com/avatars/${uid}/${av}.png?size=128`
-            : `https://cdn.discordapp.com/embed/avatars/${(BigInt(uid) >> 22n) % 6n}.png`;
-
-        // Salveaza avatarul la cheia din MongoDB daca exista
-        if (licenteCol) {
-            try {
-                await licenteCol.updateOne(
-                    { $or: [{ discord_id: uid }, { discord_tag: u.username }] },
-                    { $set: { discord_avatar_url: avatarUrl, discord_id: uid } }
-                );
-            } catch(_) {}
-        }
-
         res.json({
             ok:       true,
             username: u.global_name || u.username || '',
             id:       uid,
-            avatar:   avatarUrl,
+            avatar:   av
+                ? `https://cdn.discordapp.com/avatars/${uid}/${av}.png?size=128`
+                : `https://cdn.discordapp.com/embed/avatars/${(BigInt(uid) >> 22n) % 6n}.png`,
         });
     } catch (e) {
         res.status(500).json({ ok: false, error: e.message });
@@ -577,46 +326,64 @@ function adminRateLimit(req, res, next) {
     next();
 }
 
-// ── Helpers licente MongoDB ──
-async function readLicente() {
+// ── Helpers licente ──
+function readLicente() {
     try {
-        if (!licenteCol) return {};
-        const docs = await licenteCol.find({}).toArray();
+        if (!fs.existsSync(LICENTE_FILE)) return {};
+        const raw = fs.readFileSync(LICENTE_FILE, 'utf-8');
+        const data = JSON.parse(raw);
         const result = {};
-        for (const doc of docs) {
-            const key = doc.key;
-            if (!key) continue;
-            result[key] = {
-                pachet:       doc.pachet || '',
-                lifetime:     doc.lifetime !== undefined ? doc.lifetime : true,
-                expires:      doc.expires || null,
-                hwid_bound:   doc.hwid_bound || '',
-                discord_tag:  doc.discord_tag || '',
-                discord_id:   doc.discord_id || '',
-                blocked:      doc.blocked || false,
-                activated_at: doc.activated_at || null,
-                created_at:   doc.created_at || null,
-            };
+        const tierMap = { Basic: 'Bronz', Mid: 'Silver', Premium: 'Diamond', Preview: 'Preview' };
+        for (const [k, v] of Object.entries(data)) {
+            if (Array.isArray(v)) {
+                v.forEach(key => {
+                    result[key] = { pachet: tierMap[k] || k, lifetime: true, expires: null, hwid_bound: '', discord_tag: '', blocked: false };
+                });
+            } else if (typeof v === 'object' && v !== null) {
+                result[k] = {
+                    pachet:       v.pachet || k,
+                    lifetime:     v.lifetime !== undefined ? v.lifetime : true,
+                    expires:      v.expires || null,
+                    hwid_bound:   v.hwid_bound || '',
+                    discord_tag:  v.discord_tag || '',
+                    blocked:      v.blocked || false,
+                    activated_at: v.activated_at || null,
+                };
+            }
         }
         return result;
     } catch (e) {
-        console.error('[Licente] Eroare citire MongoDB:', e.message);
+        console.error('[Admin] Eroare citire licente.json:', e.message);
         return {};
     }
 }
 
-async function writeLicentaDoc(key, data) {
-    if (!licenteCol) throw new Error('MongoDB nedisponibil.');
-    await licenteCol.updateOne(
-        { key },
-        { $set: { key, ...data } },
-        { upsert: true }
-    );
-}
+function writeLicente(normalized) {
+    try {
+        let raw = {};
+        if (fs.existsSync(LICENTE_FILE)) {
+            raw = JSON.parse(fs.readFileSync(LICENTE_FILE, 'utf-8'));
+        }
 
-async function deleteLicentaDoc(key) {
-    if (!licenteCol) throw new Error('MongoDB nedisponibil.');
-    await licenteCol.deleteOne({ key });
+        const tierArrayKeys = ['Basic', 'Mid', 'Premium', 'Preview'];
+        const output = {};
+
+        tierArrayKeys.forEach(t => {
+            if (Array.isArray(raw[t])) {
+                const remaining = raw[t].filter(k => !normalized[k]);
+                if (remaining.length) output[t] = remaining;
+            }
+        });
+
+        for (const [key, val] of Object.entries(normalized)) {
+            output[key] = val;
+        }
+
+        fs.writeFileSync(LICENTE_FILE, JSON.stringify(output, null, 2), 'utf-8');
+    } catch (e) {
+        console.error('[Admin] Eroare scriere licente.json:', e.message);
+        throw e;
+    }
 }
 
 function genKey(tier) {
@@ -627,14 +394,14 @@ function genKey(tier) {
 }
 
 // ── GET /api/admin/licenses ──
-app.get('/api/admin/licenses', adminRateLimit, requireAdmin, async (req, res) => {
-    const licenses = await readLicente();
+app.get('/api/admin/licenses', adminRateLimit, requireAdmin, (req, res) => {
+    const licenses = readLicente();
     res.json({ success: true, licenses, count: Object.keys(licenses).length });
 });
 
 // ── POST /api/admin/generate ──
-app.post('/api/admin/generate', adminRateLimit, requireAdmin, async (req, res) => {
-    const { tier, duration, discord_tag, hwid_bound, discord_id } = req.body || {};
+app.post('/api/admin/generate', adminRateLimit, requireAdmin, (req, res) => {
+    const { tier, duration, discord_tag, hwid_bound } = req.body || {};
 
     const validTiers = ['Bronz', 'Silver', 'Diamond', 'Basic', 'Mid', 'Premium'];
     if (!validTiers.includes(tier)) {
@@ -646,11 +413,14 @@ app.post('/api/admin/generate', adminRateLimit, requireAdmin, async (req, res) =
         return res.status(400).json({ success: false, error: 'discord_tag este obligatoriu.' });
     }
 
-    const licenses = await readLicente();
+    const licenses = readLicente();
 
     let key;
     let attempts = 0;
-    do { key = genKey(tier); attempts++; } while (licenses[key] && attempts < 20);
+    do {
+        key = genKey(tier);
+        attempts++;
+    } while (licenses[key] && attempts < 20);
 
     if (licenses[key]) {
         return res.status(500).json({ success: false, error: 'Nu s-a putut genera o cheie unica.' });
@@ -659,7 +429,8 @@ app.post('/api/admin/generate', adminRateLimit, requireAdmin, async (req, res) =
     let expires = null;
     let lifetime = false;
     if (duration === 'lifetime' || !duration) {
-        lifetime = true; expires = null;
+        lifetime = true;
+        expires = null;
     } else {
         const days = parseInt(duration, 10);
         if (isNaN(days) || days <= 0) {
@@ -669,41 +440,42 @@ app.post('/api/admin/generate', adminRateLimit, requireAdmin, async (req, res) =
         lifetime = false;
     }
 
-    const licDoc = {
+    licenses[key] = {
         pachet:       tier,
         lifetime,
         expires,
         hwid_bound:   hwid_bound || '',
         discord_tag:  tag,
-        discord_id:   typeof discord_id === 'string' ? discord_id.trim() : '',
         blocked:      false,
         created_at:   new Date().toISOString(),
         activated_at: hwid_bound ? new Date().toISOString() : null,
     };
 
     try {
-        await writeLicentaDoc(key, licDoc);
+        writeLicente(licenses);
     } catch (e) {
-        return res.status(500).json({ success: false, error: 'Eroare scriere MongoDB: ' + e.message });
+        return res.status(500).json({ success: false, error: 'Eroare scriere licente.json: ' + e.message });
     }
 
-    console.log(`[Admin] Cheie generata: ${key} | ${tier} | ${lifetime ? 'Lifetime' : duration + ' zile'} | ${tag}`);
-    res.status(201).json({ success: true, key, license: licDoc });
+    console.log(`[Admin] Cheie generata: ${key} | ${tier} | ${lifetime ? 'Lifetime' : duration + ' zile'} | ${tag || '-'}`);
+    res.status(201).json({ success: true, key, license: licenses[key] });
 });
 
 // ── POST /api/admin/reset-hwid ──
-app.post('/api/admin/reset-hwid', adminRateLimit, requireAdmin, async (req, res) => {
+app.post('/api/admin/reset-hwid', adminRateLimit, requireAdmin, (req, res) => {
     const { key } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
 
-    const licenses = await readLicente();
+    const licenses = readLicente();
     if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
 
     const oldHwid = licenses[key].hwid_bound;
     licenses[key].hwid_bound = '';
     licenses[key].activated_at = null;
 
-    try { await writeLicentaDoc(key, licenses[key]); } catch (e) {
+    try {
+        writeLicente(licenses);
+    } catch (e) {
         return res.status(500).json({ success: false, error: 'Eroare scriere.' });
     }
 
@@ -712,18 +484,20 @@ app.post('/api/admin/reset-hwid', adminRateLimit, requireAdmin, async (req, res)
 });
 
 // ── POST /api/admin/set-hwid ──
-app.post('/api/admin/set-hwid', adminRateLimit, requireAdmin, async (req, res) => {
+app.post('/api/admin/set-hwid', adminRateLimit, requireAdmin, (req, res) => {
     const { key, hwid } = req.body || {};
     if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
     if (!hwid) return res.status(400).json({ success: false, error: 'HWID-ul lipseste.' });
 
-    const licenses = await readLicente();
+    const licenses = readLicente();
     if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
 
     licenses[key].hwid_bound = hwid;
     licenses[key].activated_at = new Date().toISOString();
 
-    try { await writeLicentaDoc(key, licenses[key]); } catch (e) {
+    try {
+        writeLicente(licenses);
+    } catch (e) {
         return res.status(500).json({ success: false, error: 'Eroare scriere.' });
     }
 
@@ -731,56 +505,50 @@ app.post('/api/admin/set-hwid', adminRateLimit, requireAdmin, async (req, res) =
     res.json({ success: true, key, hwid_bound: hwid });
 });
 
-// ── POST /api/admin/block ──
-app.post('/api/admin/block', adminRateLimit, requireAdmin, async (req, res) => {
-    const { key } = req.body || {};
-    if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
-
-    const licenses = await readLicente();
-    if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
-
-    try { await deleteLicentaDoc(key); } catch (e) {
-        return res.status(500).json({ success: false, error: 'Eroare stergere.' });
-    }
-
-    console.log(`[Admin] Cheie blocata si stearsa: ${key}`);
-    res.json({ success: true, key, message: 'Cheie stearsa din MongoDB.' });
-});
-
-// ── POST /api/admin/delete-review ──
-app.post('/api/admin/delete-review', adminRateLimit, requireAdmin, async (req, res) => {
-    const { id } = req.body || {};
-    if (!id) return res.status(400).json({ success: false, error: 'ID lipseste.' });
-    try {
-        const result = await reviewsCol.deleteOne({ id });
-        res.json({ success: true, deleted: result.deletedCount });
-    } catch (e) {
-        res.status(500).json({ success: false, error: e.message });
-    }
-});
-
 // ── POST /api/admin/clear-all ──
-app.post('/api/admin/clear-all', adminRateLimit, requireAdmin, async (req, res) => {
+app.post('/api/admin/clear-all', adminRateLimit, requireAdmin, (req, res) => {
     try {
-        await licenteCol.deleteMany({});
-        console.log('[Admin] Toate cheile sterse din MongoDB.');
+        const raw = fs.existsSync(LICENTE_FILE)
+            ? JSON.parse(fs.readFileSync(LICENTE_FILE, 'utf-8'))
+            : {};
+        const output = {};
+        ['Basic','Mid','Premium','Preview'].forEach(t => {
+            if (Array.isArray(raw[t])) output[t] = [];
+        });
+        fs.writeFileSync(LICENTE_FILE, JSON.stringify(output, null, 2), 'utf-8');
+        console.log('[Admin] Toate cheile sterse.');
         res.json({ success: true });
     } catch(e) {
         res.status(500).json({ success: false, error: e.message });
     }
 });
 
-// ── Pornire server — conecteaza MongoDB mai intai ──
-connectMongo().then(() => {
-    app.listen(PORT, () => {
-        console.log(`[KRSoptim API] Pornit pe portul ${PORT}`);
-    });
-}).catch(e => {
-    console.error('[KRSoptim API] Eroare fatala MongoDB:', e.message);
-    // Porneste serverul chiar daca MongoDB esueaza — recenziile nu vor merge dar restul da
-    app.listen(PORT, () => {
-        console.log(`[KRSoptim API] Pornit pe portul ${PORT} (fara MongoDB)`);
-    });
+// ── POST /api/admin/block ──
+app.post('/api/admin/block', adminRateLimit, requireAdmin, (req, res) => {
+    const { key } = req.body || {};
+    if (!key) return res.status(400).json({ success: false, error: 'Cheia lipseste.' });
+
+    const licenses = readLicente();
+    if (!licenses[key]) return res.status(404).json({ success: false, error: 'Cheie negasita.' });
+
+    delete licenses[key];
+
+    try {
+        writeLicente(licenses);
+    } catch (e) {
+        return res.status(500).json({ success: false, error: 'Eroare scriere.' });
+    }
+
+    console.log(`[Admin] Cheie blocata si stearsa: ${key}`);
+    res.json({ success: true, key, message: 'Cheie stearsa din licente.json.' });
+});
+
+app.listen(PORT, () => {
+    if (!fs.existsSync(REVIEWS_FILE)) {
+        writeReviews([]);
+    }
+    console.log(`[KRSoptim API] Pornit pe portul ${PORT}`);
+    console.log(`[KRSoptim API] Recenzii salvate în: ${REVIEWS_FILE}`);
 });
 
 // ── 404 fallback ──
