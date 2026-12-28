@@ -245,6 +245,29 @@ app.get('/api/version', (req, res) => {
     });
 });
 
+// ── GET /api/user/license ──
+app.get('/api/user/license', (req, res) => {
+    const { discord_id, username } = req.query;
+    if (!discord_id && !username) {
+        return res.status(400).json({ ok: false, error: 'discord_id sau username lipsa.' });
+    }
+    const licenses = readLicente();
+    for (const [key, lic] of Object.entries(licenses)) {
+        const tag = (lic.discord_tag || '').toLowerCase().trim();
+        const uid = (lic.discord_id || '').trim();
+        if (discord_id && uid === discord_id.trim()) {
+            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
+        }
+        if (username && tag === username.toLowerCase().trim()) {
+            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
+        }
+        if (username && tag.startsWith(username.toLowerCase().trim())) {
+            return res.json({ ok: true, key, pachet: lic.pachet, lifetime: lic.lifetime });
+        }
+    }
+    res.json({ ok: false });
+});
+
 // ── GET /download — redirect la cel mai recent release ──
 const LATEST_DOWNLOAD = 'https://github.com/dragosstefan226-cmd/krsoptim-api/releases/download/v2.5.0/KRSoptim.exe';
 app.get('/download', (req, res) => {
